@@ -1,6 +1,6 @@
-# Geheimnisse und Laufzeitdaten
+# Secrets and runtime data
 config.json
-laufzeit/
+runtime/
 voices/
 *.wav
 *.log

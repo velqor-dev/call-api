@@ -1,6 +1,6 @@
-"""Tests ohne echten Anruf: ein Schein-baresip spricht dasselbe ctrl_tcp-Protokoll.
+"""Tests without a real call: a fake baresip speaks the same ctrl_tcp protocol.
 
-Start: python -m unittest discover -s tests
+Run: python -m unittest discover -s tests
 """
 
 import json
@@ -16,165 +16,191 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from call_api import telefon  # noqa: E402
-from call_api.__main__ import text_lesen  # noqa: E402
-from call_api.sprache import RATE, einordnen  # noqa: E402
+from call_api import config, phone  # noqa: E402
+from call_api.__main__ import read_text  # noqa: E402
+from call_api.speech import RATE, classify  # noqa: E402
 
 
-def laute_abschnitte(audio):
-    """Einfache Pausenerkennung: alles über einer Schwelle ist Sprache."""
+def loud_segments(audio):
+    """Simple pause detection: everything above a threshold is speech."""
     i = np.flatnonzero(np.abs(audio) > 0.1)
     return [(i[0] / RATE, i[-1] / RATE)] if len(i) else []
 
 
-class ScheinBaresip:
-    """plan: Liste (Sekunden nach dem Abnehmen, Ereignis, Parameter)."""
+class FakeBaresip:
+    """plan: list of (seconds after pickup, event, parameter)."""
 
-    def __init__(self, lauf, plan=(), abnehmen=True, laut=None):
-        self.lauf, self.plan, self.abnehmen, self.laut = lauf, plan, abnehmen, laut
-        self.befehle = []
+    def __init__(self, run=None, plan=(), pick_up=True, loud=None, reginfo=""):
+        self.run, self.plan, self.pick_up, self.loud, self.reginfo = run, plan, pick_up, loud, reginfo
+        self.commands = []
         self.server = socket.create_server(("127.0.0.1", 0))
         self.port = self.server.getsockname()[1]
-        threading.Thread(target=self._lauf, daemon=True).start()
+        threading.Thread(target=self._serve, daemon=True).start()
 
     def close(self):
         self.server.close()
         self.s.close()
 
-    def _senden(self, typ, param=""):
-        d = json.dumps({"event": True, "type": typ, "param": param}).encode()
+    def _send(self, message):
+        d = json.dumps(message).encode()
         try:
             self.s.sendall(str(len(d)).encode() + b":" + d + b",")
         except OSError:
             pass
 
-    def _lauf(self):
+    def _event(self, kind, param=""):
+        self._send({"event": True, "type": kind, "param": param})
+
+    def _serve(self):
         self.s, _ = self.server.accept()
-        puffer = b""
+        buffer = b""
         while True:
             try:
-                teil = self.s.recv(4096)
+                chunk = self.s.recv(4096)
             except OSError:
                 return
-            if not teil:
+            if not chunk:
                 return
-            puffer += teil
-            while b":" in puffer:
-                n, rest = puffer.split(b":", 1)
+            buffer += chunk
+            while b":" in buffer:
+                n, rest = buffer.split(b":", 1)
                 if len(rest) < int(n) + 1:
                     break
-                b, puffer = json.loads(rest[:int(n)]), rest[int(n) + 1:]
-                self.befehle.append((b["command"], b["params"]))
-                if b["command"] == "dial" and self.abnehmen:
-                    threading.Thread(target=self._gespraech, daemon=True).start()
+                c, buffer = json.loads(rest[:int(n)]), rest[int(n) + 1:]
+                self.commands.append((c["command"], c["params"]))
+                if c["command"] == "reginfo":
+                    self._send({"response": True, "ok": True, "data": self.reginfo})
+                if c["command"] == "dial" and self.pick_up:
+                    threading.Thread(target=self._conversation, daemon=True).start()
 
-    def _gespraech(self):
-        self._senden("CALL_ESTABLISHED")
+    def _conversation(self):
+        self._event("CALL_ESTABLISHED")
         start = time.monotonic()
-        threading.Thread(target=self._aufnehmen, args=(start,), daemon=True).start()
-        for wann, typ, param in self.plan:
-            time.sleep(max(0, start + wann - time.monotonic()))
-            self._senden(typ, param)
+        threading.Thread(target=self._record, args=(start,), daemon=True).start()
+        for when, kind, param in self.plan:
+            time.sleep(max(0, start + when - time.monotonic()))
+            self._event(kind, param)
 
-    def _aufnehmen(self, start):
-        with open(self.lauf / "aufnahmen" / "dump-test-dec.wav", "wb") as f:
+    def _record(self, start):
+        with open(self.run / "recordings" / "dump-test-dec.wav", "wb") as f:
             with wave.open(f, "wb") as w:
                 w.setparams((1, 2, RATE, 0, "NONE", ""))
                 w.writeframes(b"")
             f.seek(44)
-            geschrieben = 0
+            written = 0
             while time.monotonic() - start < 6:
                 time.sleep(0.05)
                 t = time.monotonic() - start
-                n = int(t * RATE) - geschrieben
-                geschrieben += n
-                laut = self.laut and self.laut[0] <= t <= self.laut[1]
-                f.write((np.full(n, 12000 if laut else 0, "<i2")).tobytes())
+                n = int(t * RATE) - written
+                written += n
+                loud = self.loud and self.loud[0] <= t <= self.loud[1]
+                f.write((np.full(n, 12000 if loud else 0, "<i2")).tobytes())
                 f.flush()
 
 
-class Anruf(unittest.TestCase):
-    def anruf(self, **kw):
+class CallTest(unittest.TestCase):
+    def call(self, **kw):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
-            lauf = Path(d)
-            (lauf / "aufnahmen").mkdir()
-            self.b = ScheinBaresip(lauf, **kw)
-            cfg = {"ctrl_port": self.b.port, "ziel": "sip:test@example.org", "klingel_timeout_s": 0.6,
-                   "annahme_pause_s": 0.1, "antwort_start_timeout_s": 1.5, "antwort_pause_s": 0.6,
-                   "antwort_max_s": 4, "tasten_timeout_s": 0.6, "tasten_entprellen_s": 0.1}
-            pcm = bytes(2 * int(RATE * 0.5))  # 0,5 s Ansage, endet rund 0,7 s nach dem Abnehmen
+            run = Path(d)
+            (run / "recordings").mkdir()
+            self.b = FakeBaresip(run, **kw)
+            cfg = {"ctrl_port": self.b.port, "target": "sip:test@example.org", "ring_timeout_s": 0.6,
+                   "pickup_delay_s": 0.1, "speech_start_timeout_s": 1.5, "speech_pause_s": 0.6,
+                   "speech_max_s": 4, "digit_timeout_s": 0.6, "digit_debounce_s": 0.1}
+            pcm = bytes(2 * int(RATE * 0.5))  # 0.5 s message, ends about 0.7 s after pickup
             try:
-                return telefon.anrufen(cfg, lauf, pcm, laute_abschnitte, log=lambda *_: None)
+                return phone.call(cfg, run, pcm, loud_segments, log=lambda *_: None)
             finally:
-                self.reste = [p.name for p in lauf.rglob("*.wav")]
+                self.leftovers = [p.name for p in run.rglob("*.wav")]
                 self.b.close()
 
-    def hat_aufgelegt(self):
-        return ("hangup", "") in self.b.befehle
+    def hung_up(self):
+        return ("hangup", "") in self.b.commands
 
-    def test_ziffer_waehrend_ansage_stoppt_ansage(self):
-        e = self.anruf(plan=[(0.3, "CALL_DTMF_START", "1"), (0.35, "CALL_DTMF_END", "")])
-        self.assertEqual((e["ziffern"], e["audio"]), ("1", None))
-        self.assertTrue(self.b.befehle[-2][0] == "hangup" and self.hat_aufgelegt())
-        namen = [Path(p).name for c, p in self.b.befehle if c == "ausrc"]
-        self.assertEqual(namen, ["stille.wav", "ansage.wav", "stille.wav", "stille.wav"])
+    def test_digit_during_message_stops_it(self):
+        r = self.call(plan=[(0.3, "CALL_DTMF_START", "1"), (0.35, "CALL_DTMF_END", "")])
+        self.assertEqual((r["digits"], r["audio"]), ("1", None))
+        self.assertTrue(self.hung_up())
+        played = [Path(p).name for c, p in self.b.commands if c == "ausrc"]
+        self.assertEqual(played[:3], ["silence.wav", "message.wav", "silence.wav"])
 
-    def test_mehrere_ziffern_mit_raute(self):
-        e = self.anruf(plan=[(1.0, "CALL_DTMF_START", "0"), (1.3, "CALL_DTMF_START", "4"),
-                             (1.6, "CALL_DTMF_START", "4"), (1.8, "CALL_DTMF_START", "#")])
-        self.assertEqual(e["ziffern"], "044")
+    def test_several_digits_with_hash(self):
+        r = self.call(plan=[(1.0, "CALL_DTMF_START", "0"), (1.3, "CALL_DTMF_START", "4"),
+                            (1.6, "CALL_DTMF_START", "4"), (1.8, "CALL_DTMF_START", "#")])
+        self.assertEqual(r["digits"], "044")
 
-    def test_doppeltes_ereignis_zaehlt_einmal(self):
-        e = self.anruf(plan=[(1.0, "CALL_DTMF_START", "2"), (1.02, "CALL_DTMF_START", "2")])
-        self.assertEqual(e["ziffern"], "2")
+    def test_repeated_event_counts_once(self):
+        r = self.call(plan=[(1.0, "CALL_DTMF_START", "2"), (1.02, "CALL_DTMF_START", "2")])
+        self.assertEqual(r["digits"], "2")
 
-    def test_ziffer_schlaegt_sprache(self):
-        e = self.anruf(laut=(0.9, 1.3), plan=[(1.4, "CALL_DTMF_START", "7")])
-        self.assertEqual((e["ziffern"], e["audio"]), ("7", None))
+    def test_digit_beats_speech(self):
+        r = self.call(loud=(0.9, 1.3), plan=[(1.4, "CALL_DTMF_START", "7")])
+        self.assertEqual((r["digits"], r["audio"]), ("7", None))
 
-    def test_sprache_bis_pause(self):
-        e = self.anruf(laut=(1.0, 1.8))
-        self.assertEqual(e["ziffern"], "")
-        self.assertGreater(len(e["audio"]) / RATE, 0.8)
-        self.assertTrue(self.hat_aufgelegt())
-        self.assertNotIn("dump-test-dec.wav", self.reste if sys.platform != "win32" else [])
+    def test_speech_until_pause(self):
+        r = self.call(loud=(1.0, 1.8))
+        self.assertEqual(r["digits"], "")
+        self.assertGreater(len(r["audio"]) / RATE, 0.8)
+        self.assertTrue(self.hung_up())
+        self.assertEqual(self.leftovers, [])
 
-    def test_sprache_dann_aufgelegt(self):
-        e = self.anruf(laut=(1.0, 1.6), plan=[(1.7, "CALL_CLOSED", "")])
-        self.assertIsNotNone(e["audio"])
-        self.assertEqual(e["grund"], "aufgelegt")
-        self.assertFalse(self.hat_aufgelegt())
+    def test_speech_then_hung_up(self):
+        r = self.call(loud=(1.0, 1.6), plan=[(1.7, "CALL_CLOSED", "")])
+        self.assertIsNotNone(r["audio"])
+        self.assertEqual(r["reason"], "hung up")
+        self.assertFalse(self.hung_up())
 
-    def test_stille(self):
-        e = self.anruf()
-        self.assertTrue(e["abgenommen"])
-        self.assertEqual((e["ziffern"], e["audio"]), ("", None))
-        self.assertTrue(self.hat_aufgelegt())
+    def test_silence(self):
+        r = self.call()
+        self.assertTrue(r["answered"])
+        self.assertEqual((r["digits"], r["audio"]), ("", None))
+        self.assertTrue(self.hung_up())
 
-    def test_nicht_abgenommen(self):
-        e = self.anruf(abnehmen=False)
-        self.assertEqual((e["abgenommen"], e["grund"]), (False, "nicht abgenommen"))
-        self.assertTrue(self.hat_aufgelegt())
+    def test_not_answered(self):
+        r = self.call(pick_up=False)
+        self.assertEqual((r["answered"], r["reason"]), (False, "not answered"))
+        self.assertTrue(self.hung_up())
 
 
-class Eingabe(unittest.TestCase):
-    def test_text_lesen(self):
-        self.assertEqual(text_lesen('{"text": " Grüß dich "}'.encode(), "application/json"), ("Grüß dich", True))
-        self.assertEqual(text_lesen(b'{"text": "Hi", "warten": false}', "application/json"), ("Hi", False))
-        self.assertEqual(text_lesen(b'"Hi"', "application/json"), ("Hi", True))
-        self.assertEqual(text_lesen(b"Hi", "text/plain"), ("Hi", True))
-        for falsch in (b"{}", b'{"text": 5}', b'{"text": "  "}', b'{"text": "..."}', b"kaputt"):
+class RegistrationTest(unittest.TestCase):
+    def test_registered(self):
+        for data, expected in (("> sip:a@b  \x1b[32mOK \x1b[;m Server Expires 600s", True),
+                               ("> sip:a@b  \x1b[31mERR\x1b[;m", False), ("> sip:a@b  zzz", False)):
+            b = FakeBaresip(reginfo=data)
+            self.assertEqual(phone.registered(b.port), expected)
+            b.close()
+
+
+class InputTest(unittest.TestCase):
+    def test_read_text(self):
+        self.assertEqual(read_text('{"text": " Olé "}'.encode(), "application/json"), ("Olé", True))
+        self.assertEqual(read_text(b'{"text": "Hi", "wait": false}', "application/json"), ("Hi", False))
+        self.assertEqual(read_text(b'"Hi"', "application/json"), ("Hi", True))
+        self.assertEqual(read_text(b"Hi", "text/plain"), ("Hi", True))
+        for bad in (b"{}", b'{"text": 5}', b'{"text": "  "}', b'{"text": "..."}', b"broken"):
             with self.assertRaises(ValueError):
-                text_lesen(falsch, "application/json")
+                read_text(bad, "application/json")
         with self.assertRaises(ValueError):
-            text_lesen(b"a" * 1001, "text/plain")
+            read_text(b"a" * 1001, "text/plain")
 
-    def test_einordnen(self):
-        self.assertEqual(einordnen("42."), ("nummer", "42"))
-        self.assertEqual(einordnen("0 1 7"), ("nummer", "017"))
-        self.assertEqual(einordnen("Ja, mach das."), ("text", "Ja, mach das."))
-        self.assertEqual(einordnen("um 14 Uhr"), ("text", "um 14 Uhr"))
-        self.assertEqual(einordnen(" "), ("keine", ""))
+    def test_classify(self):
+        self.assertEqual(classify("42."), ("number", "42"))
+        self.assertEqual(classify("0 1 7"), ("number", "017"))
+        self.assertEqual(classify("Yes, do that."), ("text", "Yes, do that."))
+        self.assertEqual(classify("at 2 pm"), ("text", "at 2 pm"))
+        self.assertEqual(classify(" "), ("none", ""))
+
+    def test_config(self):
+        good = {"token": "x" * 20, "sip_user": "pi", "sip_password": "pw", "target": "sip:me@example.org"}
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "config.json"
+            path.write_text(json.dumps(good))
+            self.assertEqual(config.load(path)["port"], 8792)
+            for change in ({"token": "short"}, {"sip_password": "a;b"}, {"target": "me"}, {"sip_user": "my-pi"},
+                           {"typo": 1}):
+                path.write_text(json.dumps({**good, **change}))
+                with self.assertRaises(ValueError):
+                    config.load(path)
 
 
 if __name__ == "__main__":

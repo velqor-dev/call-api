@@ -1,46 +1,82 @@
 #!/usr/bin/env bash
-# Einrichtung auf Raspberry Pi OS / Ubuntu (64 Bit). Mehrfach ausführbar.
+# Setup for Ubuntu / Raspberry Pi OS (64 bit). Safe to run more than once.
+#
+#   bash setup.sh                                  English voice
+#   bash setup.sh --voice de_DE-thorsten-medium    another Piper voice (also sets the language)
+#   bash setup.sh --no-service                     do not install the systemd service
 set -euo pipefail
 cd "$(dirname "$0")"
-ORDNER="$PWD"
+DIR="$PWD"
 
-sudo apt-get update
-sudo apt-get install -y baresip-core ffmpeg python3-venv curl
-
-[ -d venv ] || python3 -m venv venv
-./venv/bin/pip install -r requirements.txt
-
-STIMME=de_DE-thorsten-medium
-URL=https://huggingface.co/rhasspy/piper-voices/resolve/main/de/de_DE/thorsten/medium
-mkdir -p voices
-for datei in "$STIMME.onnx" "$STIMME.onnx.json"; do
-  if [ ! -f "voices/$datei" ]; then
-    curl -fL -o "voices/$datei.teil" "$URL/$datei"
-    mv "voices/$datei.teil" "voices/$datei"
-  fi
+VOICE=""
+SERVICE=1
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --voice) VOICE="${2:?--voice needs a name}"; shift 2 ;;
+    --no-service) SERVICE=0; shift ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
 done
-
-if [ ! -f config.json ]; then
-  (umask 077; ./venv/bin/python - <<'PY'
-import json, secrets
-c = json.load(open("config.example.json", encoding="utf-8"))
-c["token"] = secrets.token_urlsafe(32)
-json.dump(c, open("config.json", "w", encoding="utf-8"), indent=2, ensure_ascii=False)
-PY
-  )
-  echo "config.json angelegt (mit zufälligem Token)."
+if [ -n "$VOICE" ] && ! [[ "$VOICE" =~ ^[a-z]+_[A-Z]+-[A-Za-z0-9_]+-(x_low|low|medium|high)$ ]]; then
+  echo "Voice must look like en_US-ljspeech-medium" >&2; exit 2
 fi
 
-sudo tee /etc/systemd/system/call-api.service >/dev/null <<UNIT
+echo "== System packages"
+sudo apt-get update -q
+sudo apt-get install -y -q baresip-core ffmpeg python3-venv curl
+
+echo "== Python packages"
+[ -d venv ] || python3 -m venv venv
+./venv/bin/pip install -q -r requirements.txt
+
+echo "== config.json"
+MODULES="$(dirname "$(dpkg -L baresip-core | grep '/ctrl_tcp\.so$' | head -n 1)")"
+(umask 077; VOICE="$VOICE" MODULES="$MODULES" ./venv/bin/python - <<'PY'
+import json, os, secrets
+new = not os.path.exists("config.json")
+c = json.load(open("config.example.json" if new else "config.json", encoding="utf-8"))
+if new:
+    c["token"] = secrets.token_urlsafe(32)
+    c["baresip_modules"] = os.environ["MODULES"]
+if os.environ["VOICE"]:
+    c["voice"] = f"voices/{os.environ['VOICE']}.onnx"
+    c["language"] = os.environ["VOICE"].split("_")[0]
+with open("config.json", "w", encoding="utf-8") as f:
+    json.dump(c, f, indent=2, ensure_ascii=False)
+print("created with a random token" if new else "kept existing file")
+PY
+)
+
+echo "== Voice (Piper)"
+setting() { ./venv/bin/python -c 'import json,sys; e=json.load(open("config.example.json")); e.update(json.load(open("config.json"))); print(e[sys.argv[1]])' "$1"; }
+NAME="$(basename "$(setting voice)" .onnx)"
+LOCALE="${NAME%%-*}"; REST="${NAME#*-}"; SPEAKER="${REST%-*}"; QUALITY="${REST##*-}"
+URL="https://huggingface.co/rhasspy/piper-voices/resolve/main/${LOCALE%%_*}/$LOCALE/$SPEAKER/$QUALITY"
+mkdir -p voices
+for file in "$NAME.onnx" "$NAME.onnx.json"; do
+  if [ ! -f "voices/$file" ]; then
+    curl -fsSL -o "voices/$file.part" "$URL/$file"
+    mv "voices/$file.part" "voices/$file"
+  fi
+done
+echo "$NAME"
+
+echo "== Speech recognition (Whisper)"
+./venv/bin/python -c 'import sys; from faster_whisper import download_model; download_model(sys.argv[1])' "$(setting whisper_model)"
+setting whisper_model
+
+if [ "$SERVICE" = 1 ]; then
+  echo "== systemd service"
+  sudo tee /etc/systemd/system/call-api.service >/dev/null <<UNIT
 [Unit]
-Description=Call API (Text rein, Linphone-Anruf, Antwort raus)
+Description=Call API (text in, Linphone call, answer out)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 User=$(id -un)
-WorkingDirectory=$ORDNER
-ExecStart="$ORDNER/venv/bin/python" -m call_api
+WorkingDirectory=$DIR
+ExecStart="$DIR/venv/bin/python" -m call_api
 Environment=PYTHONUNBUFFERED=1
 Restart=on-failure
 RestartSec=10
@@ -49,8 +85,13 @@ TimeoutStopSec=10
 [Install]
 WantedBy=multi-user.target
 UNIT
-sudo systemctl daemon-reload
+  sudo systemctl daemon-reload
+fi
 
-echo
-echo "Fertig. Jetzt in config.json sip_user, sip_passwort und ziel eintragen, dann:"
-echo "  sudo systemctl enable --now call-api"
+cat <<'TXT'
+
+Setup finished. Next:
+  1. Enter sip_user, sip_password and target in config.json
+  2. ./venv/bin/python -m call_api --check
+  3. sudo systemctl enable --now call-api
+TXT
