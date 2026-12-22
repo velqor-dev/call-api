@@ -1,0 +1,5 @@
+piper-tts==1.9.2
+faster-whisper==1.2.1
+numpy>=2,<3
+starlette>=1,<2
+uvicorn>=0.50,<1

@@ -1,0 +1,14 @@
+# Geheimnisse und Laufzeitdaten
+config.json
+laufzeit/
+voices/
+*.wav
+*.log
+*.jsonl
+.env
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc

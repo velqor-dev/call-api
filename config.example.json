@@ -1,0 +1,27 @@
+{
+  "token": "HIER_LANGEN_ZUFALLSWERT_EINTRAGEN",
+  "host": "0.0.0.0",
+  "port": 8792,
+
+  "sip_user": "mein-pi",
+  "sip_passwort": "PASSWORT_DES_PI_KONTOS",
+  "sip_domain": "sip.linphone.org",
+  "ziel": "sip:mein-handy@sip.linphone.org",
+
+  "stimme": "voices/de_DE-thorsten-medium.onnx",
+  "whisper_modell": "small",
+  "sprache": "de",
+
+  "klingel_timeout_s": 45,
+  "annahme_pause_s": 1.5,
+  "antwort_start_timeout_s": 10,
+  "antwort_pause_s": 2,
+  "antwort_max_s": 60,
+  "tasten_timeout_s": 3,
+  "tasten_entprellen_s": 0.25,
+
+  "sip_port": 5066,
+  "ctrl_port": 4446,
+  "rtp_ports": "10400-10500",
+  "baresip_module": "/usr/lib/baresip/modules"
+}
